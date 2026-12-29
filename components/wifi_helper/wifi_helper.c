@@ -70,7 +70,7 @@ static bool has_sta_configured()
 {
     static const uint8_t empty_bssid[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
     wifi_config_t config = {};
-    if (esp_wifi_get_config(ESP_IF_WIFI_STA, &config) != ESP_OK)
+    if (esp_wifi_get_config(WIFI_IF_STA, &config) != ESP_OK)
     {
         return false;
     }
@@ -140,7 +140,7 @@ static void set_wifi_credentials()
     wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;    // require WPA2 minimum
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(ESP_IF_WIFI_STA, &wifi_config));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
 }
 
 

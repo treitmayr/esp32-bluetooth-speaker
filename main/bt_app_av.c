@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2021-2022 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2021-2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Unlicense OR CC0-1.0
  */
@@ -11,6 +11,7 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <inttypes.h>
 #include <math.h>
 #include "esp_log.h"
 
@@ -25,14 +26,6 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#ifdef CONFIG_EXAMPLE_A2DP_SINK_OUTPUT_INTERNAL_DAC
-// DAC DMA mode is only supported by the legacy I2S driver, it will be replaced once DAC has its own DMA dirver
-#include "driver/i2s.h"
-#else
-#include "driver/i2s_std.h"
-#endif
-
-#include "sys/lock.h"
 
 /* AVRCP used transaction labels */
 #define APP_RC_CT_TL_GET_CAPS            (0)
@@ -49,8 +42,9 @@
  * STATIC FUNCTION DECLARATIONS
  ******************************/
 
-/* allocate new meta buffer */
-static void bt_app_alloc_meta_buffer(esp_avrc_ct_cb_param_t *param);
+/* deep copy and deep free of metadata responses */
+static void bt_app_copy_metadata(void *p_dest, void *p_src, int len);
+static void bt_app_free_metadata(void *p_param);
 /* handler for new track is loaded */
 static void bt_av_new_track(void);
 /* handler for track status change */
@@ -59,10 +53,6 @@ static void bt_av_playback_changed(void);
 static void bt_av_play_pos_changed(void);
 /* notification event handler */
 static void bt_av_notify_evt_handler(uint8_t event_id, esp_avrc_rn_param_t *event_parameter);
-/* installation for i2s */
-static void bt_i2s_driver_install(void);
-/* uninstallation for i2s */
-static void bt_i2s_driver_uninstall(void);
 /* set volume by remote controller */
 static void volume_set_by_controller(uint8_t volume);
 /* set volume by local host */
@@ -81,32 +71,37 @@ static void bt_av_hdl_avrc_tg_evt(uint16_t event, void *p_param);
  ******************************/
 
 static uint32_t s_pkt_cnt = 0;               /* count for audio packet */
-static esp_a2d_audio_state_t s_audio_state = ESP_A2D_AUDIO_STATE_STOPPED;
-                                             /* audio stream datapath state */
 static const char *s_a2d_conn_state_str[] = {"Disconnected", "Connecting", "Connected", "Disconnecting"};
                                              /* connection state in string */
-static const char *s_a2d_audio_state_str[] = {"Suspended", "Stopped", "Started"};
+static const char *s_a2d_audio_state_str[] = {"Suspended", "Started"};
                                              /* audio stream datapath state in string */
 static esp_avrc_rn_evt_cap_mask_t s_avrc_peer_rn_cap;
                                              /* AVRC target notification capability bit mask */
 static TaskHandle_t s_vcs_task_hdl = NULL;   /* handle for volume change simulation task */
 static bool s_volume_notify;                 /* notify volume change or not */
-#ifndef CONFIG_EXAMPLE_A2DP_SINK_OUTPUT_INTERNAL_DAC
-i2s_chan_handle_t tx_chan = NULL;
-#endif
 
 /********************************
  * STATIC FUNCTION DEFINITIONS
  *******************************/
 
-static void bt_app_alloc_meta_buffer(esp_avrc_ct_cb_param_t *param)
+static void bt_app_copy_metadata(void *p_dest, void *p_src, int len)
 {
-    esp_avrc_ct_cb_param_t *rc = (esp_avrc_ct_cb_param_t *)(param);
-    uint8_t *attr_text = (uint8_t *) malloc (rc->meta_rsp.attr_length + 1);
+    esp_avrc_ct_cb_param_t *dest = (esp_avrc_ct_cb_param_t *)p_dest;
+    esp_avrc_ct_cb_param_t *src = (esp_avrc_ct_cb_param_t *)p_src;
 
-    memcpy(attr_text, rc->meta_rsp.attr_text, rc->meta_rsp.attr_length);
-    attr_text[rc->meta_rsp.attr_length] = 0;
-    rc->meta_rsp.attr_text = attr_text;
+    dest->meta_rsp.attr_text = (uint8_t *) malloc(src->meta_rsp.attr_length + 1);
+    if (dest->meta_rsp.attr_text) {
+        memcpy(dest->meta_rsp.attr_text, src->meta_rsp.attr_text, src->meta_rsp.attr_length);
+        dest->meta_rsp.attr_text[src->meta_rsp.attr_length] = 0;
+    }
+}
+
+static void bt_app_free_metadata(void *p_param)
+{
+    esp_avrc_ct_cb_param_t *rc = (esp_avrc_ct_cb_param_t *)p_param;
+
+    free(rc->meta_rsp.attr_text);
+    rc->meta_rsp.attr_text = NULL;
 }
 
 static void bt_av_new_track(void)
@@ -184,7 +179,7 @@ static void bt_av_notify_evt_handler(uint8_t event_id, esp_avrc_rn_param_t *even
         break;
     /* when track playing position changed, this event comes */
     case ESP_AVRC_RN_PLAY_POS_CHANGED:
-        ESP_LOGD(BT_AV_TAG, "Play position changed: %d ms", event_parameter->play_pos);
+        ESP_LOGD(BT_AV_TAG, "Play position changed: %" PRIu32 " ms", event_parameter->play_pos);
         bt_av_play_pos_changed();
         break;
     /* when volume changes, this event comes */
@@ -198,66 +193,6 @@ static void bt_av_notify_evt_handler(uint8_t event_id, esp_avrc_rn_param_t *even
         ESP_LOGW(BT_AV_TAG, "Unhandled event: %d", event_id);
         break;
     }
-}
-
-void bt_i2s_driver_install(void)
-{
-#ifdef CONFIG_EXAMPLE_A2DP_SINK_OUTPUT_INTERNAL_DAC
-    /* I2S configuration parameters */
-    i2s_config_t i2s_config = {
-        .mode = I2S_MODE_MASTER | I2S_MODE_TX | I2S_MODE_DAC_BUILT_IN,
-        .sample_rate = 44100,
-        .bits_per_sample = 16,
-        .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,       /* 2-channels */
-        .communication_format = I2S_COMM_FORMAT_STAND_MSB,
-        .dma_buf_count = 6,
-        .dma_buf_len = 60,
-        .intr_alloc_flags = 0,                              /* default interrupt priority */
-        .tx_desc_auto_clear = true                          /* auto clear tx descriptor on underflow */
-    };
-
-    /* enable I2S */
-    ESP_ERROR_CHECK(i2s_driver_install(0, &i2s_config, 0, NULL));
-    ESP_ERROR_CHECK(i2s_set_dac_mode(I2S_DAC_CHANNEL_BOTH_EN));
-    ESP_ERROR_CHECK(i2s_set_pin(0, NULL));
-#else
-    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    chan_cfg.auto_clear = true;
-    i2s_std_config_t std_cfg = {
-        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(44100),
-        .slot_cfg = I2S_STD_MSB_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
-        .gpio_cfg = {
-            .mclk = I2S_GPIO_UNUSED,
-            .bclk = CONFIG_EXAMPLE_I2S_BCK_PIN,
-            .ws = CONFIG_EXAMPLE_I2S_LRCK_PIN,
-            .dout = CONFIG_EXAMPLE_I2S_DATA_PIN,
-            .din = I2S_GPIO_UNUSED,
-            .invert_flags = {
-                .mclk_inv = false,
-                .bclk_inv = false,
-                .ws_inv = false,
-            },
-        },
-    };
-#ifdef CONFIG_SOC_I2S_SUPPORTS_APLL
-    /* use APLL for high precision clock */
-    std_cfg.clk_cfg.clk_src = I2S_CLK_SRC_APLL;
-#endif
-    /* enable I2S */
-    ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_chan, NULL));
-    ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_chan, &std_cfg));
-    ESP_ERROR_CHECK(i2s_channel_enable(tx_chan));
-#endif
-}
-
-void bt_i2s_driver_uninstall(void)
-{
-#ifdef CONFIG_EXAMPLE_A2DP_SINK_OUTPUT_INTERNAL_DAC
-    i2s_driver_uninstall(0);
-#else
-    ESP_ERROR_CHECK(i2s_channel_disable(tx_chan));
-    ESP_ERROR_CHECK(i2s_del_channel(tx_chan));
-#endif
 }
 
 static void volume_set_by_controller(uint8_t volume)
@@ -306,13 +241,12 @@ static void bt_av_hdl_a2d_evt(uint16_t event, void *p_param)
             s_a2d_conn_state_str[a2d->conn_stat.state], bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
         if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
             esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
-            bt_i2s_task_shut_down();
-            bt_i2s_driver_uninstall();
+            bt_audio_close();
         } else if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED){
             esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
-            bt_i2s_task_start_up();
+            bt_audio_start();
         } else if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTING) {
-            bt_i2s_driver_install();
+            bt_audio_open();
         }
         break;
     }
@@ -320,7 +254,6 @@ static void bt_av_hdl_a2d_evt(uint16_t event, void *p_param)
     case ESP_A2D_AUDIO_STATE_EVT: {
         a2d = (esp_a2d_cb_param_t *)(p_param);
         ESP_LOGI(BT_AV_TAG, "A2DP audio state: %s", s_a2d_audio_state_str[a2d->audio_stat.state]);
-        s_audio_state = a2d->audio_stat.state;
         if (ESP_A2D_AUDIO_STATE_STARTED == a2d->audio_stat.state) {
             s_pkt_cnt = 0;
         }
@@ -332,44 +265,25 @@ static void bt_av_hdl_a2d_evt(uint16_t event, void *p_param)
         ESP_LOGI(BT_AV_TAG, "A2DP audio stream configuration, codec type: %d", a2d->audio_cfg.mcc.type);
         /* for now only SBC stream is supported */
         if (a2d->audio_cfg.mcc.type == ESP_A2D_MCT_SBC) {
-            ESP_LOGD(BT_AV_TAG, "Configure audio player: %x-%x-%x-%x",
-                     a2d->audio_cfg.mcc.cie.sbc[0],
-                     a2d->audio_cfg.mcc.cie.sbc[1],
-                     a2d->audio_cfg.mcc.cie.sbc[2],
-                     a2d->audio_cfg.mcc.cie.sbc[3]);
+            const esp_a2d_cie_sbc_t *sbc = &a2d->audio_cfg.mcc.cie.sbc_info;
+            ESP_LOGD(BT_AV_TAG, "Configure audio player: %x-%x-%x-%x-%x-%d-%d",
+                     sbc->samp_freq, sbc->ch_mode, sbc->block_len, sbc->num_subbands,
+                     sbc->alloc_mthd, sbc->min_bitpool, sbc->max_bitpool);
 
             int sample_rate = 16000;
             int ch_count = 2;
-            char oct0 = a2d->audio_cfg.mcc.cie.sbc[0];
-            if (oct0 & (0x01 << 6)) {
+            if (sbc->samp_freq & ESP_A2D_SBC_CIE_SF_32K) {
                 sample_rate = 32000;
-            } else if (oct0 & (0x01 << 5)) {
+            } else if (sbc->samp_freq & ESP_A2D_SBC_CIE_SF_44K) {
                 sample_rate = 44100;
-            } else if (oct0 & (0x01 << 4)) {
+            } else if (sbc->samp_freq & ESP_A2D_SBC_CIE_SF_48K) {
                 sample_rate = 48000;
             }
 
-            if (oct0 & (0x01 << 3)) {
+            if (sbc->ch_mode & ESP_A2D_SBC_CIE_CH_MODE_MONO) {
                 ch_count = 1;
             }
-        #ifdef CONFIG_EXAMPLE_A2DP_SINK_OUTPUT_INTERNAL_DAC
-            i2s_set_clk(0, sample_rate, 16, ch_count);
-        #else
-            i2s_channel_disable(tx_chan);
-            i2s_std_clk_config_t clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(sample_rate);
-#ifdef CONFIG_SOC_I2S_SUPPORTS_APLL
-            clk_cfg.clk_src = I2S_CLK_SRC_APLL;
-#endif
-            i2s_std_slot_config_t slot_cfg = I2S_STD_MSB_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, ch_count);
-            i2s_channel_reconfig_std_clock(tx_chan, &clk_cfg);
-            i2s_channel_reconfig_std_slot(tx_chan, &slot_cfg);
-            i2s_channel_enable(tx_chan);
-        #endif
-            ESP_LOGD(BT_AV_TAG, "Configure audio player: %x-%x-%x-%x",
-                     a2d->audio_cfg.mcc.cie.sbc[0],
-                     a2d->audio_cfg.mcc.cie.sbc[1],
-                     a2d->audio_cfg.mcc.cie.sbc[2],
-                     a2d->audio_cfg.mcc.cie.sbc[3]);
+            bt_audio_set_format(sample_rate, ch_count);
             ESP_LOGI(BT_AV_TAG, "Audio player configured, sample rate: %d", sample_rate);
         }
         break;
@@ -379,6 +293,8 @@ static void bt_av_hdl_a2d_evt(uint16_t event, void *p_param)
         a2d = (esp_a2d_cb_param_t *)(p_param);
         if (ESP_A2D_INIT_SUCCESS == a2d->a2d_prof_stat.init_state) {
             ESP_LOGD(BT_AV_TAG, "A2DP PROF STATE: Init Complete");
+            /* Get the default value of the delay value */
+            esp_a2d_sink_get_delay_value();
         } else {
             ESP_LOGD(BT_AV_TAG, "A2DP PROF STATE: Deinit Complete");
         }
@@ -451,8 +367,11 @@ static void bt_av_hdl_avrc_ct_evt(uint16_t event, void *p_param)
     }
     /* when metadata responsed, this event comes */
     case ESP_AVRC_CT_METADATA_RSP_EVT: {
-        ESP_LOGI(BT_RC_CT_TAG, "AVRC metadata rsp: attribute id 0x%x, %s", rc->meta_rsp.attr_id, rc->meta_rsp.attr_text);
-        free(rc->meta_rsp.attr_text);
+        if (rc->meta_rsp.attr_text) {
+            ESP_LOGI(BT_RC_CT_TAG, "AVRC metadata rsp: attribute id 0x%x, %s", rc->meta_rsp.attr_id, rc->meta_rsp.attr_text);
+        } else {
+            ESP_LOGE(BT_RC_CT_TAG, "AVRC metadata rsp: attr_text NULL");
+        }
         break;
     }
     /* when notified, this event comes */
@@ -463,7 +382,12 @@ static void bt_av_hdl_avrc_ct_evt(uint16_t event, void *p_param)
     }
     /* when feature of remote device indicated, this event comes */
     case ESP_AVRC_CT_REMOTE_FEATURES_EVT: {
-        ESP_LOGI(BT_RC_CT_TAG, "AVRC remote features %x, TG features %x", rc->rmt_feats.feat_mask, rc->rmt_feats.tg_feat_flag);
+        ESP_LOGI(BT_RC_CT_TAG, "AVRC remote features %" PRIx32 ", TG features %x", rc->rmt_feats.feat_mask, rc->rmt_feats.tg_feat_flag);
+        break;
+    }
+    /* when avrcp controller init or deinit completed, this event comes */
+    case ESP_AVRC_CT_PROF_STATE_EVT: {
+        ESP_LOGD(BT_RC_CT_TAG, "AVRCP CT STATE: %d", rc->avrc_ct_init_stat.state);
         break;
     }
     /* when notification capability of peer device got, this event comes */
@@ -489,9 +413,10 @@ static void bt_app_volume_sim_task_handler(bool create)
     #ifdef CONFIG_EXAMPLE_A2DP_ENABLE_VOLUME_SIMULATION_TASK
         if (create) {
             /* create task to simulate volume change */
-            xTaskCreate(volume_change_simulation, "vcsT", 2048, NULL, 5, &s_vcs_task_hdl);
-        } else {
+            xTaskCreate(volume_change_simulation, "vcsT", 4 * 1024, NULL, 5, &s_vcs_task_hdl);
+        } else if (s_vcs_task_hdl) {
             vTaskDelete(s_vcs_task_hdl);
+            s_vcs_task_hdl = NULL;
             ESP_LOGI(BT_RC_TG_TAG, "Stop volume change simulation");
         }
     #else
@@ -515,6 +440,10 @@ static void bt_av_hdl_avrc_tg_evt(uint16_t event, void *p_param)
         ESP_LOGI(BT_RC_TG_TAG, "AVRC conn_state evt: state %d, [%02x:%02x:%02x:%02x:%02x:%02x]",
                  rc->conn_stat.connected, bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
 
+        if (!rc->conn_stat.connected) {
+            /* a new controller has to register for notifications again */
+            s_volume_notify = false;
+        }
         bt_app_volume_sim_task_handler(rc->conn_stat.connected);
         break;
     }
@@ -531,7 +460,7 @@ static void bt_av_hdl_avrc_tg_evt(uint16_t event, void *p_param)
     }
     /* when notification registered (see bt_av_hdl_stack_evt() (main.c)), this event comes */
     case ESP_AVRC_TG_REGISTER_NOTIFICATION_EVT: {
-        ESP_LOGI(BT_RC_TG_TAG, "AVRC register event notification: %d, param: 0x%x", rc->reg_ntf.event_id, rc->reg_ntf.event_parameter);
+        ESP_LOGI(BT_RC_TG_TAG, "AVRC register event notification: %d, param: 0x%" PRIx32, rc->reg_ntf.event_id, rc->reg_ntf.event_parameter);
         if (rc->reg_ntf.event_id == ESP_AVRC_RN_VOLUME_CHANGE) {
             ESP_LOGI(BT_RC_TG_TAG, "AVRC register event notification for volume change");
             s_volume_notify = true;
@@ -543,7 +472,17 @@ static void bt_av_hdl_avrc_tg_evt(uint16_t event, void *p_param)
     }
     /* when feature of remote device indicated, this event comes */
     case ESP_AVRC_TG_REMOTE_FEATURES_EVT: {
-        ESP_LOGD(BT_RC_TG_TAG, "AVRC remote features: %x, CT features: %x", rc->rmt_feats.feat_mask, rc->rmt_feats.ct_feat_flag);
+        ESP_LOGD(BT_RC_TG_TAG, "AVRC remote features: %" PRIx32 ", CT features: %x", rc->rmt_feats.feat_mask, rc->rmt_feats.ct_feat_flag);
+        break;
+    }
+    /* when the peer sets a player application value, this event comes */
+    case ESP_AVRC_TG_SET_PLAYER_APP_VALUE_EVT: {
+        ESP_LOGD(BT_RC_TG_TAG, "AVRC set player application value");
+        break;
+    }
+    /* when avrcp target init or deinit completed, this event comes */
+    case ESP_AVRC_TG_PROF_STATE_EVT: {
+        ESP_LOGD(BT_RC_TG_TAG, "AVRCP TG STATE: %d", rc->avrc_tg_init_stat.state);
         break;
     }
     /* others */
@@ -567,7 +506,7 @@ void bt_app_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
     case ESP_A2D_SNK_PSC_CFG_EVT:
     case ESP_A2D_SNK_SET_DELAY_VALUE_EVT:
     case ESP_A2D_SNK_GET_DELAY_VALUE_EVT: {
-        bt_app_work_dispatch(bt_av_hdl_a2d_evt, event, param, sizeof(esp_a2d_cb_param_t), NULL);
+        bt_app_work_dispatch(bt_av_hdl_a2d_evt, event, param, sizeof(esp_a2d_cb_param_t), NULL, NULL);
         break;
     }
     default:
@@ -582,7 +521,7 @@ void bt_app_a2d_data_cb(const uint8_t *data, uint32_t len)
 
     /* log the number every 100 packets */
     if (++s_pkt_cnt % 100 == 0) {
-        ESP_LOGD(BT_AV_TAG, "Audio packet count: %u", s_pkt_cnt);
+        ESP_LOGD(BT_AV_TAG, "Audio packet count: %" PRIu32, s_pkt_cnt);
         /*ESP_LOGI(BT_AV_TAG, "Audio packet count %u (min: %d, max: %d)", s_pkt_cnt, pcm_min, pcm_max);
         pcm_max = 0;
         pcm_min = 0; */
@@ -593,14 +532,16 @@ void bt_app_rc_ct_cb(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t *param
 {
     switch (event) {
     case ESP_AVRC_CT_METADATA_RSP_EVT:
-        bt_app_alloc_meta_buffer(param);
-        /* fall through */
+        bt_app_work_dispatch(bt_av_hdl_avrc_ct_evt, event, param, sizeof(esp_avrc_ct_cb_param_t),
+                             bt_app_copy_metadata, bt_app_free_metadata);
+        break;
     case ESP_AVRC_CT_CONNECTION_STATE_EVT:
     case ESP_AVRC_CT_PASSTHROUGH_RSP_EVT:
     case ESP_AVRC_CT_CHANGE_NOTIFY_EVT:
     case ESP_AVRC_CT_REMOTE_FEATURES_EVT:
-    case ESP_AVRC_CT_GET_RN_CAPABILITIES_RSP_EVT: {
-        bt_app_work_dispatch(bt_av_hdl_avrc_ct_evt, event, param, sizeof(esp_avrc_ct_cb_param_t), NULL);
+    case ESP_AVRC_CT_GET_RN_CAPABILITIES_RSP_EVT:
+    case ESP_AVRC_CT_PROF_STATE_EVT: {
+        bt_app_work_dispatch(bt_av_hdl_avrc_ct_evt, event, param, sizeof(esp_avrc_ct_cb_param_t), NULL, NULL);
         break;
     }
     default:
@@ -618,7 +559,8 @@ void bt_app_rc_tg_cb(esp_avrc_tg_cb_event_t event, esp_avrc_tg_cb_param_t *param
     case ESP_AVRC_TG_SET_ABSOLUTE_VOLUME_CMD_EVT:
     case ESP_AVRC_TG_REGISTER_NOTIFICATION_EVT:
     case ESP_AVRC_TG_SET_PLAYER_APP_VALUE_EVT:
-        bt_app_work_dispatch(bt_av_hdl_avrc_tg_evt, event, param, sizeof(esp_avrc_tg_cb_param_t), NULL);
+    case ESP_AVRC_TG_PROF_STATE_EVT:
+        bt_app_work_dispatch(bt_av_hdl_avrc_tg_evt, event, param, sizeof(esp_avrc_tg_cb_param_t), NULL, NULL);
         break;
     default:
         ESP_LOGW(BT_RC_TG_TAG, "Invalid AVRC event: %d", event);

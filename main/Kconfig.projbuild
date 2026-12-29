@@ -7,9 +7,12 @@ menu "A2DP Example Configuration"
             Select to use Internal DAC or external I2S driver
 
         config EXAMPLE_A2DP_SINK_OUTPUT_INTERNAL_DAC
+            depends on IDF_TARGET_ESP32
             bool "Internal DAC"
             help
-                Select this to use Internal DAC sink output
+                Select this to use Internal DAC sink output,
+                note that DAC_DMA_AUTO_16BIT_ALIGN should be turned off
+                because the audio data are already 16-bit wide
 
         config EXAMPLE_A2DP_SINK_OUTPUT_EXTERNAL_I2S
             bool "External I2S Codec"
@@ -38,6 +41,14 @@ menu "A2DP Example Configuration"
         depends on EXAMPLE_A2DP_SINK_OUTPUT_EXTERNAL_I2S
         help
             GPIO number to use for I2S Data Driver.
+
+    config EXAMPLE_SSP_ENABLED
+        bool "Secure Simple Pairing"
+        depends on BT_CLASSIC_ENABLED
+        default y
+        help
+            This enables the Secure Simple Pairing. If disabled,
+            Bluedroid will only support Legacy Pairing
 
     config EXAMPLE_A2DP_ENABLE_VOLUME_SIMULATION_TASK
         bool "Enable volume simulation task"
