@@ -3,6 +3,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* volume while it is not known who controls it */
+#define BT_APP_VOLUME_DEFAULT   0x20
+#define BT_APP_VOLUME_MAX       0x7f
+
 /*
 * Initializes volume control data structures.
 * Allowed dB values in the range of -96 to 0.

@@ -26,6 +26,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/timers.h"
 
 /* AVRCP used transaction labels */
 #define APP_RC_CT_TL_GET_CAPS            (0)
@@ -33,7 +34,9 @@
 #define APP_RC_CT_TL_RN_TRACK_CHANGE     (2)
 #define APP_RC_CT_TL_RN_PLAYBACK_CHANGE  (3)
 #define APP_RC_CT_TL_RN_PLAY_POS_CHANGE  (4)
-#define APP_RC_CT_TL_RN_VOLUME_CHANGE    (5)
+
+/* time given to the peer to take over volume control after connecting */
+#define APP_VOLUME_TAKEOVER_TIMEOUT_MS   3000
 
 /* Application layer causes delay value */
 #define APP_DELAY_VALUE                  50  // 5ms
@@ -79,6 +82,9 @@ static esp_avrc_rn_evt_cap_mask_t s_avrc_peer_rn_cap;
                                              /* AVRC target notification capability bit mask */
 static TaskHandle_t s_vcs_task_hdl = NULL;   /* handle for volume change simulation task */
 static bool s_volume_notify;                 /* notify volume change or not */
+static bool s_a2d_connected;
+static bool s_peer_controls_volume;          /* peer has set the volume or subscribed to it */
+static TimerHandle_t s_volume_timer = NULL;  /* grants full volume to peers without volume control */
 
 /********************************
  * STATIC FUNCTION DEFINITIONS
@@ -141,28 +147,51 @@ static void bt_av_play_pos_changed(void)
     }
 }
 
-static void bt_av_volume_change(uint8_t volume, bool initial)
+/* runs in the application task, like all other volume handling */
+static void bt_av_volume_takeover_timeout(uint16_t event, void *p_param)
 {
-    bool cmd_supported = esp_avrc_rn_evt_bit_mask_operation(ESP_AVRC_BIT_MASK_OP_TEST,
-                                                            &s_avrc_peer_rn_cap,
-                                                            ESP_AVRC_RN_VOLUME_CHANGE);
-    if (initial)
-    {
-        ESP_LOGI(BT_RC_CT_TAG, "Controller will%s report volume changes",
-                 cmd_supported ? "" : " not");
-        /* switch to maximum volume, assuming the volume will be
-           changed on the device itself */
-        volume_set_by_local_host(cmd_supported ? 0x20 : 0x7f);
+    /* the timer is active again if it was restarted while this event was queued */
+    if (!s_a2d_connected || s_peer_controls_volume || xTimerIsTimerActive(s_volume_timer)) {
+        return;
     }
-    else
-    {
-        /* register notification if peer support the event_id */
-        if (cmd_supported)
-        {
-            esp_avrc_ct_send_register_notification_cmd(APP_RC_CT_TL_RN_VOLUME_CHANGE,
-                                                       ESP_AVRC_RN_VOLUME_CHANGE, 0);
-        }
+    ESP_LOGI(BT_AV_TAG, "Peer does not control the volume, switching to maximum");
+    volume_set_by_local_host(BT_APP_VOLUME_MAX);
+}
+
+static void bt_av_volume_timer_cb(TimerHandle_t timer)
+{
+    bt_app_work_dispatch(bt_av_volume_takeover_timeout, 0, NULL, 0, NULL, NULL);
+}
+
+/* (re)start waiting for the peer to take over volume control */
+static void bt_av_volume_timer_start(void)
+{
+    if (s_peer_controls_volume) {
+        return;
     }
+    if (s_volume_timer == NULL) {
+        s_volume_timer = xTimerCreate("volTmr", pdMS_TO_TICKS(APP_VOLUME_TAKEOVER_TIMEOUT_MS),
+                                      pdFALSE, NULL, bt_av_volume_timer_cb);
+    }
+    if (s_volume_timer == NULL || xTimerReset(s_volume_timer, pdMS_TO_TICKS(10)) != pdPASS) {
+        ESP_LOGE(BT_AV_TAG, "%s failed", __func__);
+    }
+}
+
+static void bt_av_volume_timer_stop(void)
+{
+    if (s_volume_timer) {
+        xTimerStop(s_volume_timer, pdMS_TO_TICKS(10));
+    }
+}
+
+/* the AVRCP connection is gone, so is everything we know about the peer */
+static void bt_av_volume_reset(void)
+{
+    bt_av_volume_timer_stop();
+    s_peer_controls_volume = false;
+    s_volume_notify = false;
+    bt_app_set_volume(BT_APP_VOLUME_DEFAULT);
 }
 
 static void bt_av_notify_evt_handler(uint8_t event_id, esp_avrc_rn_param_t *event_parameter)
@@ -181,12 +210,6 @@ static void bt_av_notify_evt_handler(uint8_t event_id, esp_avrc_rn_param_t *even
     case ESP_AVRC_RN_PLAY_POS_CHANGED:
         ESP_LOGD(BT_AV_TAG, "Play position changed: %" PRIu32 " ms", event_parameter->play_pos);
         bt_av_play_pos_changed();
-        break;
-    /* when volume changes, this event comes */
-    case ESP_AVRC_RN_VOLUME_CHANGE:
-        const uint8_t vol = event_parameter->volume;
-        ESP_LOGI(BT_RC_CT_TAG, "Volume change: %d", vol);
-        bt_av_volume_change(vol, false);
         break;
     /* others */
     default:
@@ -242,9 +265,17 @@ static void bt_av_hdl_a2d_evt(uint16_t event, void *p_param)
         if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
             esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
             bt_audio_close();
+            s_a2d_connected = false;
+            bt_av_volume_timer_stop();
+            /* keep the peer's choice as long as it can still control the volume */
+            if (!s_peer_controls_volume) {
+                bt_app_set_volume(BT_APP_VOLUME_DEFAULT);
+            }
         } else if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED){
             esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
             bt_audio_start();
+            s_a2d_connected = true;
+            bt_av_volume_timer_start();
         } else if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTING) {
             bt_audio_open();
         }
@@ -352,11 +383,11 @@ static void bt_av_hdl_avrc_ct_evt(uint16_t event, void *p_param)
         if (rc->conn_stat.connected) {
             /* get remote supported event_ids of peer AVRCP Target */
             esp_avrc_ct_send_get_rn_capabilities_cmd(APP_RC_CT_TL_GET_CAPS);
+            bt_av_volume_timer_start();
         } else {
             /* clear peer notification capability record */
             s_avrc_peer_rn_cap.bits = 0;
-            /* switch back to conservative volume */
-            bt_app_set_volume(0x20);
+            bt_av_volume_reset();
         }
         break;
     }
@@ -398,7 +429,6 @@ static void bt_av_hdl_avrc_ct_evt(uint16_t event, void *p_param)
         bt_av_new_track();
         bt_av_playback_changed();
         bt_av_play_pos_changed();
-        bt_av_volume_change(0, true);
         break;
     }
     /* others */
@@ -440,9 +470,10 @@ static void bt_av_hdl_avrc_tg_evt(uint16_t event, void *p_param)
         ESP_LOGI(BT_RC_TG_TAG, "AVRC conn_state evt: state %d, [%02x:%02x:%02x:%02x:%02x:%02x]",
                  rc->conn_stat.connected, bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
 
-        if (!rc->conn_stat.connected) {
-            /* a new controller has to register for notifications again */
-            s_volume_notify = false;
+        if (rc->conn_stat.connected) {
+            bt_av_volume_timer_start();
+        } else {
+            bt_av_volume_reset();
         }
         bt_app_volume_sim_task_handler(rc->conn_stat.connected);
         break;
@@ -455,6 +486,8 @@ static void bt_av_hdl_avrc_tg_evt(uint16_t event, void *p_param)
     /* when absolute volume command from remote device set, this event comes */
     case ESP_AVRC_TG_SET_ABSOLUTE_VOLUME_CMD_EVT: {
         ESP_LOGD(BT_RC_TG_TAG, "AVRC set absolute volume: %d %%", (int)rc->set_abs_vol.volume * 100 / 0x7f);
+        s_peer_controls_volume = true;
+        bt_av_volume_timer_stop();
         volume_set_by_controller(rc->set_abs_vol.volume);
         break;
     }
@@ -463,6 +496,12 @@ static void bt_av_hdl_avrc_tg_evt(uint16_t event, void *p_param)
         ESP_LOGI(BT_RC_TG_TAG, "AVRC register event notification: %d, param: 0x%" PRIx32, rc->reg_ntf.event_id, rc->reg_ntf.event_parameter);
         if (rc->reg_ntf.event_id == ESP_AVRC_RN_VOLUME_CHANGE) {
             ESP_LOGI(BT_RC_TG_TAG, "AVRC register event notification for volume change");
+            if (!s_peer_controls_volume) {
+                /* never report the automatic maximum to the peer, it might adopt it */
+                bt_app_set_volume(BT_APP_VOLUME_DEFAULT);
+                s_peer_controls_volume = true;
+                bt_av_volume_timer_stop();
+            }
             s_volume_notify = true;
             esp_avrc_rn_param_t rn_param;
             rn_param.volume = bt_app_get_volume();

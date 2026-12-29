@@ -5,7 +5,9 @@ This project is based on the [ESP-IDF A2DP-SINK demo](https://github.com/espress
 
 * Over-the-air updates with configurable update server (currently only via http, not https)
 * Dithering to improve audio quality at lower volumes (kicking in at half the maximum volume)
-* Volume control (but initial volume still needs fixes)
+* Volume control: Playback starts at a low level. If the connected device neither sets
+  the volume nor subscribes to it within 3 seconds, the speaker switches to full level,
+  assuming that the volume is adjusted on the device itself.
 
 The first item is intended for putting the ESP32+DAC inside a closed speaker, but still
 be able to update it.
