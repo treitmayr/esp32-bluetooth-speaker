@@ -3,11 +3,12 @@ ESP32 Bluetooth Speaker
 
 This project is based on the [ESP-IDF A2DP-SINK demo](https://github.com/espressif/esp-idf/tree/v6.1.1/examples/bluetooth/bluedroid/classic_bt/a2dp_sink_stream) with a number of changes:
 
-* Over-the-air updates with configurable update server (currently only via http, not https)
-* Dithering to improve audio quality at lower volumes (kicking in at half the maximum volume)
 * Volume control: Playback starts at a low level. If the connected device neither sets
   the volume nor subscribes to it within 3 seconds, the speaker switches to full level,
   assuming that the volume is adjusted on the device itself.
+* Dithering to improve audio quality at lower volumes (kicking in at half the maximum volume).
+* Automatic A2DP reconnection.
+* Over-the-air updates with configurable update server (currently only via http, not https).
 
 The first item is intended for putting the ESP32+DAC inside a closed speaker, but still
 be able to update it.
@@ -21,6 +22,16 @@ The default settings assume the following I2S connections:
 | GPIO26    | BCK          |
 
 This project is intended to be built using [PlatformIO](https://platformio.org/).
+
+## Automatic A2DP reconnection
+
+After a successful A2DP connection, the speaker stores the remote device's Bluetooth
+address in NVS and attempts to reconnect to that device once at the next startup. Saving
+the same address again does not rewrite NVS. A normal disconnect clears the saved address,
+whereas an abnormal disconnect, such as temporary signal loss, keeps it. ESP-IDF does not
+report whether a normal disconnect was initiated by the phone or the speaker, so either
+can clear the saved address. Without a saved address, the speaker remains available for
+manual pairing.
 
 ## Build variants
 

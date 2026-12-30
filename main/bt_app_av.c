@@ -18,6 +18,7 @@
 #include "bt_app_core.h"
 #include "bt_app_av.h"
 #include "bt_app_volume_control.h"
+#include "bt_app_reconnect.h"
 #include "esp_bt_main.h"
 #include "esp_bt_device.h"
 #include "esp_gap_bt_api.h"
@@ -263,6 +264,11 @@ static void bt_av_hdl_a2d_evt(uint16_t event, void *p_param)
         ESP_LOGI(BT_AV_TAG, "A2DP connection state: %s, [%02x:%02x:%02x:%02x:%02x:%02x]",
             s_a2d_conn_state_str[a2d->conn_stat.state], bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
         if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
+            /* Keep the peer after signal loss, but forget it after a normal disconnect.
+             * ESP-IDF does not identify who initiated a normal disconnection. */
+            if (a2d->conn_stat.disc_rsn == ESP_A2D_DISC_RSN_NORMAL) {
+                bt_app_reconnect_clear_peer(bda);
+            }
             esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
             bt_audio_close();
             s_a2d_connected = false;
@@ -275,6 +281,7 @@ static void bt_av_hdl_a2d_evt(uint16_t event, void *p_param)
             esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
             bt_audio_start();
             s_a2d_connected = true;
+            bt_app_reconnect_save_peer(bda);
             bt_av_volume_timer_start();
         } else if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTING) {
             bt_audio_open();
@@ -326,6 +333,7 @@ static void bt_av_hdl_a2d_evt(uint16_t event, void *p_param)
             ESP_LOGD(BT_AV_TAG, "A2DP PROF STATE: Init Complete");
             /* Get the default value of the delay value */
             esp_a2d_sink_get_delay_value();
+            bt_app_reconnect_start();
         } else {
             ESP_LOGD(BT_AV_TAG, "A2DP PROF STATE: Deinit Complete");
         }
